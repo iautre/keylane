@@ -160,7 +160,12 @@ async function probe(a: Account) {
 async function savePool(p: Pool) { try { await api('/admin/api/model-pools', { method: 'PUT', body: JSON.stringify(p) }); ElMessage.success(`${p.public_model} 策略已保存`); await loadAll() } catch (e) { error.value = e instanceof Error ? e.message : '保存失败' } }
 function logout() { signedIn.value = false; adminPassword.value = ''; sessionStorage.removeItem('keylane-admin') }
 function fmt(ms: number) { return ms > 0 ? `${Math.round(ms)} ms` : '—' }
-function ago(date: string) { if (!date) return '—'; return new Date(date).toLocaleString() }
+function ago(date: string) {
+  if (!date) return '—'
+  const d = new Date(date)
+  if (isNaN(d.getTime())) return date
+  return d.toLocaleString('zh-CN', { hour12: false }).replace(/\//g, '-')
+}
 
 onMounted(() => { if (adminPassword.value) loadAll() })
 </script>
