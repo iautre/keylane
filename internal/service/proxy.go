@@ -39,8 +39,22 @@ func (s *Service) chatCompletions(c *gin.Context) {
 	}
 	pool, ok := s.pool(model)
 	if !ok {
-		c.JSON(404, openAIError("model_not_found", "model pool is not configured"))
+		// Use 400 rather than 404: some OpenAI-compatible clients treat any 404
+		// from /chat/completions as "this host does not serve the Chat
+		// Completions API" and refuse to send requests at all.
+		c.JSON(400, openAIError("model_not_found", "model "+model+" is not configured; available models: "+strings.Join(s.availableModels(), ", ")))
 		return
+	}
+	if pool.PublicModel != "" && pool.PublicModel != model {
+		// The client sent a different casing (or spelling variant) of a configured
+		// model. Normalize to the configured name so account lookup, metrics and
+		// the upstream request all agree on a single spelling.
+		model = pool.PublicModel
+		payload["model"] = model
+		if body, err = json.Marshal(payload); err != nil {
+			c.JSON(http.StatusInternalServerError, openAIError("gateway_error", "could not normalize model name"))
+			return
+		}
 	}
 	candidates := s.candidates(model, pool.Strategy)
 	if len(candidates) == 0 {

@@ -411,6 +411,13 @@ func (s *Service) Register(r *gin.Engine) {
 
 	r.GET("/v1/models", s.gatewayAuth(), s.models)
 	r.POST("/v1/chat/completions", s.gatewayAuth(), s.chatCompletions)
+
+	// Some OpenAI-compatible clients strip the /v1 segment from the path they
+	// request even when the configured base URL includes it, so they end up
+	// calling /chat/completions and /models directly. Serve the same handlers at
+	// the root path to stay compatible with those clients.
+	r.GET("/models", s.gatewayAuth(), s.models)
+	r.POST("/chat/completions", s.gatewayAuth(), s.chatCompletions)
 }
 
 func (s *Service) adminAuth() gin.HandlerFunc {
@@ -896,8 +903,30 @@ func (s *Service) account(id string) (Account, bool) {
 func (s *Service) pool(model string) (Pool, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	p, ok := s.pools[model]
-	return p, ok
+	if p, ok := s.pools[model]; ok {
+		return p, true
+	}
+	// Fall back to a case-insensitive match so clients that normalize the
+	// model name to lower case still reach the intended pool.
+	for name, p := range s.pools {
+		if strings.EqualFold(name, model) {
+			return p, true
+		}
+	}
+	return Pool{}, false
+}
+
+// availableModels returns the public model names currently configured, used to
+// make model_not_found errors actionable.
+func (s *Service) availableModels() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	names := make([]string, 0, len(s.pools))
+	for name := range s.pools {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 func (s *Service) encrypt(plain string) (string, error) {
