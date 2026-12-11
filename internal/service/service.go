@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -20,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -93,6 +95,7 @@ type GatewayKey struct {
 type Service struct {
 	db                    *sql.DB
 	adminPassword         string
+	sessionKey            []byte
 	clientKey             string
 	aead                  cipher.AEAD
 	httpClient            *http.Client
@@ -151,6 +154,9 @@ func New(path, adminPassword, clientKey, encryptionSecret string) (*Service, err
 	if err != nil {
 		return nil, err
 	}
+	// Session cookies are signed with a key derived from ENCRYPTION_SECRET so a
+	// browser can stay signed in without keeping the admin password anywhere.
+	sessionKey := sha256.Sum256([]byte(encryptionSecret + "|keylane-admin-session"))
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, err
@@ -169,7 +175,7 @@ func New(path, adminPassword, clientKey, encryptionSecret string) (*Service, err
 	}
 	queueSize := envInt("METRICS_QUEUE_SIZE", 1000, 32, 100000)
 	s := &Service{
-		db: db, adminPassword: adminPassword, clientKey: clientKey, aead: aead,
+		db: db, adminPassword: adminPassword, sessionKey: sessionKey[:], clientKey: clientKey, aead: aead,
 		httpClient: &http.Client{Transport: &http.Transport{
 			Proxy: http.ProxyFromEnvironment, MaxIdleConns: 128, MaxIdleConnsPerHost: 16,
 			IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
@@ -396,6 +402,10 @@ func (s *Service) Register(r *gin.Engine) {
 		c.JSON(http.StatusOK, gin.H{"status": "ready", "database": "ok"})
 	})
 	admin := r.Group("/admin/api", s.adminAuth())
+	// Login and logout must stay outside adminAuth so they are reachable while
+	// signed out; logout still tolerates an already expired session.
+	r.POST("/admin/api/login", s.adminLogin)
+	r.POST("/admin/api/logout", s.adminLogout)
 	admin.GET("/overview", s.overview)
 	admin.GET("/accounts", s.listAccounts)
 	admin.POST("/accounts", s.createAccount)
@@ -426,12 +436,88 @@ func (s *Service) adminAuth() gin.HandlerFunc {
 		if provided == "" {
 			provided = strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
 		}
-		if !constantEqual(provided, s.adminPassword) {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		if constantEqual(provided, s.adminPassword) {
+			c.Next()
 			return
 		}
-		c.Next()
+		// A signed session cookie lets the browser stay signed in across reloads
+		// and restarts without storing the admin password client side.
+		if cookie, err := c.Cookie(sessionCookieName); err == nil && s.sessionValid(cookie) {
+			c.Next()
+			return
+		}
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 	}
+}
+
+const sessionCookieName = "keylane_admin"
+
+// signSession returns "<unix expiry>.<hmac>" so the cookie stays tamper evident.
+func (s *Service) signSession(expiry int64) string {
+	payload := strconv.FormatInt(expiry, 10)
+	mac := hmac.New(sha256.New, s.sessionKey)
+	mac.Write([]byte(payload))
+	return payload + "." + hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Service) sessionValid(value string) bool {
+	payload, signature, ok := strings.Cut(value, ".")
+	if !ok {
+		return false
+	}
+	mac := hmac.New(sha256.New, s.sessionKey)
+	mac.Write([]byte(payload))
+	if !hmac.Equal([]byte(signature), []byte(hex.EncodeToString(mac.Sum(nil)))) {
+		return false
+	}
+	expiry, err := strconv.ParseInt(payload, 10, 64)
+	if err != nil {
+		return false
+	}
+	return time.Now().Unix() < expiry
+}
+
+func (s *Service) adminLogin(c *gin.Context) {
+	var in struct {
+		Password string `json:"password"`
+		Remember bool   `json:"remember"`
+	}
+	if err := c.ShouldBindJSON(&in); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式不正确"})
+		return
+	}
+	if !constantEqual(in.Password, s.adminPassword) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "管理密码不正确"})
+		return
+	}
+	maxAge := 0 // session cookie: dropped when the browser closes
+	expiry := time.Now().Add(12 * time.Hour)
+	if in.Remember {
+		maxAge = 30 * 24 * 60 * 60
+		expiry = time.Now().Add(30 * 24 * time.Hour)
+	}
+	c.SetSameSite(http.SameSiteLaxMode)
+	//nolint:staticcheck // gin requires the legacy signature here.
+	c.SetCookie(sessionCookieName, s.signSession(expiry.Unix()), maxAge, "/", "", requestIsHTTPS(c.Request), true)
+	c.Status(http.StatusNoContent)
+}
+
+func (s *Service) adminLogout(c *gin.Context) {
+	c.SetSameSite(http.SameSiteLaxMode)
+	c.SetCookie(sessionCookieName, "", -1, "/", "", requestIsHTTPS(c.Request), true)
+	c.Status(http.StatusNoContent)
+}
+
+// requestIsHTTPS reports whether the browser reached us over TLS, including the
+// common case of KeyLane sitting behind a TLS terminating reverse proxy.
+func requestIsHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		return true
+	}
+	return strings.EqualFold(r.Header.Get("X-Forwarded-Scheme"), "https")
 }
 
 func (s *Service) gatewayAuth() gin.HandlerFunc {

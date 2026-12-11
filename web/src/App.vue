@@ -9,7 +9,8 @@ type ProbeOutcome = { ok: boolean; status: number; ttft_ms: number; total_ms: nu
 type ProbeState = { phase: 'idle' | 'probing' | 'done'; outcome?: ProbeOutcome; at?: number }
 type GatewayKey = { id: string; name: string; prefix: string; key?: string; created_at: string }
 
-const adminPassword = ref(sessionStorage.getItem('keylane-admin') || '')
+const adminPassword = ref('')
+const rememberLogin = ref(true)
 const signedIn = ref(false)
 const error = ref('')
 const busy = ref(false)
@@ -41,9 +42,9 @@ const callExample = computed(() => [
 
 async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers)
-  headers.set('X-Admin-Password', adminPassword.value)
+  if (adminPassword.value) headers.set('X-Admin-Password', adminPassword.value)
   if (init.body) headers.set('Content-Type', 'application/json')
-  const response = await fetch(path, { ...init, headers })
+  const response = await fetch(path, { ...init, headers, credentials: 'same-origin' })
   if (!response.ok) {
     let message = `Request failed (${response.status})`
     try { const body = await response.json(); message = body.error || body.message || message } catch {}
@@ -53,8 +54,9 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   return response.json()
 }
 
-async function loadAll() {
-  busy.value = true; error.value = ''
+async function loadAll(silent = false) {
+  busy.value = true
+  if (!silent) error.value = ''
   try {
     const [ov, ac, po, req, keys] = await Promise.all([
       api<typeof overview.value>('/admin/api/overview'),
@@ -65,8 +67,23 @@ async function loadAll() {
     ])
     overview.value = ov
     accounts.value = ac.data; pools.value = po.data; requests.value = req.data; gatewayKeys.value = keys.data
-    signedIn.value = true; sessionStorage.setItem('keylane-admin', adminPassword.value)
-  } catch (e) { signedIn.value = false; sessionStorage.removeItem('keylane-admin'); error.value = e instanceof Error ? e.message : '连接失败' }
+    signedIn.value = true
+    error.value = ''
+  } catch (e) {
+    signedIn.value = false
+    if (!silent) error.value = e instanceof Error ? e.message : '连接失败'
+  }
+  finally { busy.value = false }
+}
+
+async function login() {
+  if (!adminPassword.value) { error.value = '请输入管理密码'; return }
+  busy.value = true; error.value = ''
+  try {
+    await api('/admin/api/login', { method: 'POST', body: JSON.stringify({ password: adminPassword.value, remember: rememberLogin.value }) })
+    adminPassword.value = ''
+    await loadAll()
+  } catch (e) { signedIn.value = false; error.value = e instanceof Error ? e.message : '登录失败' }
   finally { busy.value = false }
 }
 
@@ -158,7 +175,12 @@ async function probe(a: Account) {
   }
 }
 async function savePool(p: Pool) { try { await api('/admin/api/model-pools', { method: 'PUT', body: JSON.stringify(p) }); ElMessage.success(`${p.public_model} 策略已保存`); await loadAll() } catch (e) { error.value = e instanceof Error ? e.message : '保存失败' } }
-function logout() { signedIn.value = false; adminPassword.value = ''; sessionStorage.removeItem('keylane-admin') }
+async function logout() {
+  try { await api('/admin/api/logout', { method: 'POST' }) } catch {}
+  signedIn.value = false
+  adminPassword.value = ''
+  accounts.value = []; pools.value = []; requests.value = []; gatewayKeys.value = []
+}
 function fmt(ms: number) { return ms > 0 ? `${Math.round(ms)} ms` : '—' }
 function ago(date: string) {
   if (!date) return '—'
@@ -167,7 +189,8 @@ function ago(date: string) {
   return d.toLocaleString('zh-CN', { hour12: false }).replace(/\//g, '-')
 }
 
-onMounted(() => { if (adminPassword.value) loadAll() })
+// A valid session cookie signs us in silently; only prompt when it is absent.
+onMounted(() => { loadAll(true) })
 </script>
 
 <template>
@@ -175,7 +198,7 @@ onMounted(() => { if (adminPassword.value) loadAll() })
     <div class="login-card">
       <div class="brand-mark">K</div><p class="eyebrow">PERSONAL MODEL GATEWAY</p><h1>KeyLane</h1>
       <p class="muted">统一管理模型账号，自动选择近期响应最快的可用线路。</p>
-      <el-form @submit.prevent="loadAll"><el-form-item label="管理密码"><el-input v-model="adminPassword" type="password" show-password placeholder="输入 ADMIN_PASSWORD" @keyup.enter="loadAll" /></el-form-item><el-button type="primary" class="full" :loading="busy" @click="loadAll">进入控制台</el-button></el-form>
+      <el-form @submit.prevent="login"><el-form-item label="管理密码"><el-input v-model="adminPassword" type="password" show-password placeholder="输入 ADMIN_PASSWORD" @keyup.enter="login" /></el-form-item><el-checkbox v-model="rememberLogin" class="remember-row">记住登录状态（30 天）</el-checkbox><el-button type="primary" class="full" :loading="busy" @click="login">进入控制台</el-button></el-form>
       <p v-if="error" class="error-text">{{ error }}</p>
     </div>
   </div>
